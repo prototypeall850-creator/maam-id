@@ -58,6 +58,22 @@ tetap aman — tinggal lihat `ui-missing.tsv` setelah update upstream.
 
 ## Penyesuaian edisi Indonesia
 
+Fitur baru di versi ini:
+
+- **VPN Sistem Android**: tombol Connect/Disconnect di *设置 → 网络与诊断*
+  memakai `VpnService` + inbound TUN sing-box (gvisor). Traffic seluruh
+  perangkat dibelokkan ke node terpilih; akun yang tidak punya proxy sendiri
+  otomatis memakai node VPN yang sama lewat inbound `mixed` lokal.
+  Bisa memilih node dari proxy pool / subscription / manual URL, IPv6
+  dual-stack, MTU, dan daftar aplikasi yang dikecualikan dari VPN.
+- **Ambil Proxy Gratis**: di modal proxy pool (tab *手动节点*) ada tombol untuk
+  mengambil dan menguji proxy gratis dari sumber publik (proxifly, TheSpeedX,
+  monosans). Proxy yang hidup bisa dimasukkan ke daftar manual dan pool bisa
+  diset untuk auto-refresh tiap 6 jam.
+- **Proxy lebih stabil**: timeout handshake/connect, perbaikan health check
+  `{rand}`, watchdog sing-box Android/desktop, fail-closed saat pool belum siap,
+  cleanup listener, dan transaksi settings dengan rollback.
+
 Fitur yang bergantung pada layanan China/upstream dinonaktifkan di build ini:
 
 - Provider bawaan dihapus: **小豆 · Doubao**, **Gemini · Google**, **Instinct**, **Grok Bot**.
@@ -83,11 +99,21 @@ Prasyarat:
 
 ```bash
 npm ci
-node scripts/fetch-sing-box.mjs --targets aarch64-linux-android
-npm run build                                  # cek frontend (tsc + vite)
+npm run i18n:check && npm run build          # cek frontend (tsc + vite)
 npm run tauri -- android init --ci --skip-targets-install
-npm run tauri -- android build --apk           # hasil di src-tauri/gen/android/app/build/outputs/apk/
+node scripts/sync-android-resources.mjs
+NDK_HOME="$HOME/Android/Sdk/ndk/28.2.13676358" \
+  npm run tauri -- android build --apk --ci --target aarch64
 ```
+
+Catatan: engine sing-box Android (`libdiehao_sing_box.so`) **tidak diunduh**
+lewat `scripts/fetch-sing-box.mjs`; Gradle (`BuildSingBox`) mengompilasinya
+dari `src-tauri/mobile-sing-box` dengan Go + NDK (tag `with_gvisor` untuk TUN
+VPN). `scripts/fetch-sing-box.mjs` hanya untuk sidecar desktop (macOS, Windows,
+Linux): `node scripts/fetch-sing-box.mjs`.
+
+Untuk build satu ABI saja (lebih cepat/kecil), set `MAAM_SINGBOX_ABIS`:
+`arm64-v8a`, `armeabi-v7a`, `x86_64`, atau `x86` (dipisahkan koma).
 
 Desktop (opsional, untuk dev cepat):
 

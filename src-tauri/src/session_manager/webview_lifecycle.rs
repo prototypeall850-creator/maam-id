@@ -870,7 +870,9 @@ impl SessionManager {
             .cloned();
           let is_virtual_brain = ext_opt.is_none()
             && crate::storage::is_local_brain_channel_key(&key)
-            && !Self::resolve_local_brain_targets(&locked.store).is_empty();
+            && Self::resolve_local_brain_targets(&locked.store)
+              .map(|targets| !targets.is_empty())
+              .unwrap_or(true);
           let display_title = if let Some(ref ext) = ext_opt {
             let tag = if key.provider_id.is_api() { "API" } else { "CLI" };
             format!("{tag} · {}", ext.name)
@@ -1173,7 +1175,9 @@ impl SessionManager {
             .any(|e| e.account_key() == key);
           let is_virtual_brain = !has_ext
             && crate::storage::is_local_brain_channel_key(&key)
-            && !Self::resolve_local_brain_targets(&locked.store).is_empty();
+            && Self::resolve_local_brain_targets(&locked.store)
+              .map(|targets| !targets.is_empty())
+              .unwrap_or(true);
           if !has_ext && !is_virtual_brain {
             return Err("未找到对应的 API / CLI 成员配置".to_string());
           }

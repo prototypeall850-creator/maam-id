@@ -207,6 +207,84 @@ impl Default for RelayProxyConfig {
   }
 }
 
+fn default_vpn_mtu() -> u16 {
+  9000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnConfig {
+  #[serde(default)]
+  pub auto_connect: bool,
+  #[serde(default)]
+  pub pool_id: Option<String>,
+  #[serde(default)]
+  pub node_id: Option<String>,
+  #[serde(default)]
+  pub manual_url: Option<String>,
+  #[serde(default)]
+  pub enable_ipv6: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dns_server: Option<String>,
+  #[serde(default = "default_vpn_mtu")]
+  pub mtu: u16,
+  #[serde(default)]
+  pub bypass_packages: Vec<String>,
+}
+
+impl Default for VpnConfig {
+  fn default() -> Self {
+    Self {
+      auto_connect: false,
+      pool_id: None,
+      node_id: None,
+      manual_url: None,
+      enable_ipv6: false,
+      dns_server: None,
+      mtu: default_vpn_mtu(),
+      bypass_packages: Vec::new(),
+    }
+  }
+}
+
+fn default_free_proxy_refresh_hours() -> u16 {
+  6
+}
+
+fn default_free_proxy_max_nodes() -> u16 {
+  30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeProxyConfig {
+  #[serde(default)]
+  pub sources: Vec<String>,
+  #[serde(default = "default_free_proxy_refresh_hours")]
+  pub auto_refresh_hours: u16,
+  #[serde(default)]
+  pub last_fetch_at: u64,
+  #[serde(default = "default_free_proxy_max_nodes")]
+  pub max_nodes: u16,
+  #[serde(default = "default_true")]
+  pub only_alive: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pool_id: Option<String>,
+}
+
+impl Default for FreeProxyConfig {
+  fn default() -> Self {
+    Self {
+      sources: Vec::new(),
+      auto_refresh_hours: default_free_proxy_refresh_hours(),
+      last_fetch_at: 0,
+      max_nodes: default_free_proxy_max_nodes(),
+      only_alive: true,
+      pool_id: None,
+    }
+  }
+}
+
 pub const VALID_REPLY_SOUND_PRESETS: &[&str] = &["crystal", "pop", "marimba", "piano"];
 
 pub fn normalize_reply_sound_preset(raw: &str) -> String {
@@ -775,6 +853,10 @@ pub struct AppSettings {
   #[serde(default)]
   pub relay_proxy: RelayProxyConfig,
   #[serde(default)]
+  pub vpn: VpnConfig,
+  #[serde(default)]
+  pub free_proxy: FreeProxyConfig,
+  #[serde(default)]
   pub webdav: WebDavConfig,
   #[serde(default)]
   pub browser_bridge: BrowserBridgeConfig,
@@ -823,6 +905,8 @@ impl Default for AppSettings {
       notify_only_when_background: false,
       ai_note_access_enabled: false,
       relay_proxy: RelayProxyConfig::default(),
+      vpn: VpnConfig::default(),
+      free_proxy: FreeProxyConfig::default(),
       webdav: WebDavConfig::default(),
       browser_bridge: BrowserBridgeConfig::default(),
       computer_use: ComputerUseSettings::default(),
@@ -2405,6 +2489,42 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           manual_url: parsed_relay.manual_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
           bypass_tun: parsed_relay.bypass_tun,
           enable_ipv6: parsed_relay.enable_ipv6,
+        };
+      }
+    }
+    if let Some(vpn_val) = settings_obj.get("vpn") {
+      if let Ok(parsed_vpn) = serde_json::from_value::<VpnConfig>(vpn_val.clone()) {
+        settings.vpn = VpnConfig {
+          auto_connect: parsed_vpn.auto_connect,
+          pool_id: parsed_vpn.pool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          node_id: parsed_vpn.node_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          manual_url: parsed_vpn.manual_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          enable_ipv6: parsed_vpn.enable_ipv6,
+          dns_server: parsed_vpn.dns_server.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          mtu: if parsed_vpn.mtu >= 1280 { parsed_vpn.mtu } else { default_vpn_mtu() },
+          bypass_packages: parsed_vpn
+            .bypass_packages
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        };
+      }
+    }
+    if let Some(free_val) = settings_obj.get("freeProxy").or_else(|| settings_obj.get("free_proxy")) {
+      if let Ok(parsed_free) = serde_json::from_value::<FreeProxyConfig>(free_val.clone()) {
+        settings.free_proxy = FreeProxyConfig {
+          sources: parsed_free
+            .sources
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+          auto_refresh_hours: parsed_free.auto_refresh_hours.min(168),
+          last_fetch_at: parsed_free.last_fetch_at,
+          max_nodes: parsed_free.max_nodes.clamp(1, 200),
+          only_alive: parsed_free.only_alive,
+          pool_id: parsed_free.pool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         };
       }
     }

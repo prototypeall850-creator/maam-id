@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
@@ -199,6 +200,18 @@ class DownloadApkArgs {
     var userAgent: String = ""
 }
 
+@InvokeArg
+class StartVpnArgs {
+    var ipv4Address: String = "172.19.0.1"
+    var ipv4Prefix: Int = 30
+    var ipv6Address: String? = null
+    var ipv6Prefix: Int = 126
+    var dnsServer: String = "172.19.0.2"
+    var mtu: Int = 9000
+    var sessionName: String = "MAAM VPN"
+    var disallowedApps: Array<String> = emptyArray()
+}
+
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
@@ -218,6 +231,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private var backCallbackInstalled: Boolean = false
 
     private val localNetPermSeq = AtomicInteger(0)
+
+    private val vpnSeq = AtomicInteger(0)
 
     override fun load(webView: WebView) {
         if (backCallbackInstalled) return
@@ -1162,6 +1177,113 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject(t.message ?: AccountSessionLanguage.text("无法打开扫码界面", "Could not open the QR scanner"))
             }
         }
+    }
+
+    @Command
+    fun prepareVpn(invoke: Invoke) {
+        val context = activity.applicationContext
+        val consentIntent = try {
+            VpnService.prepare(context)
+        } catch (t: Throwable) {
+            invoke.reject(t.message ?: "VPN prepare failed")
+            return
+        }
+        if (consentIntent == null) {
+            invoke.resolve(JSObject().apply { put("granted", true) })
+            return
+        }
+        val compActivity = activity as? ComponentActivity
+        if (compActivity == null) {
+            invoke.reject("VPN consent requires a ComponentActivity")
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                val key = "maam_vpn_consent_${vpnSeq.incrementAndGet()}"
+                var launcher: ActivityResultLauncher<Intent>? = null
+                launcher = compActivity.activityResultRegistry.register(
+                    key,
+                    ActivityResultContracts.StartActivityForResult(),
+                ) { result ->
+                    launcher?.unregister()
+                    invoke.resolve(JSObject().apply { put("granted", result.resultCode == Activity.RESULT_OK) })
+                }
+                launcher.launch(consentIntent)
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "VPN consent failed")
+            }
+        }
+    }
+
+    @Command
+    fun startVpnTun(invoke: Invoke) {
+        val args = invoke.parseArgs(StartVpnArgs::class.java)
+        val context = activity.applicationContext
+        activity.runOnUiThread {
+            try {
+                MaamVpnService.pendingStartCallback = { fd, error ->
+                    if (fd != null && fd > 0) {
+                        invoke.resolve(JSObject().apply {
+                            put("fd", fd)
+                            put("running", true)
+                        })
+                    } else {
+                        invoke.reject(error ?: "VPN start failed")
+                    }
+                }
+                val intent = MaamVpnService.buildStartIntent(context).apply {
+                    putExtra(MaamVpnService.EXTRA_IPV4_ADDRESS, args.ipv4Address)
+                    putExtra(MaamVpnService.EXTRA_IPV4_PREFIX, args.ipv4Prefix)
+                    if (!args.ipv6Address.isNullOrBlank()) {
+                        putExtra(MaamVpnService.EXTRA_IPV6_ADDRESS, args.ipv6Address)
+                        putExtra(MaamVpnService.EXTRA_IPV6_PREFIX, args.ipv6Prefix)
+                    }
+                    putExtra(MaamVpnService.EXTRA_DNS_SERVER, args.dnsServer)
+                    putExtra(MaamVpnService.EXTRA_MTU, args.mtu)
+                    putExtra(MaamVpnService.EXTRA_SESSION_NAME, args.sessionName)
+                    putExtra(MaamVpnService.EXTRA_DISALLOWED_APPS, args.disallowedApps)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (t: Throwable) {
+                MaamVpnService.pendingStartCallback = null
+                invoke.reject(t.message ?: "VPN start failed")
+            }
+        }
+    }
+
+    @Command
+    fun stopVpnTun(invoke: Invoke) {
+        val context = activity.applicationContext
+        activity.runOnUiThread {
+            try {
+                MaamVpnService.pendingStopCallback = {
+                    invoke.resolve(JSObject().apply { put("running", false) })
+                }
+                try {
+                    context.startService(MaamVpnService.buildStopIntent(context))
+                } catch (_: IllegalStateException) {
+                    context.stopService(Intent(context, MaamVpnService::class.java))
+                    MaamVpnService.pendingStopCallback = null
+                    invoke.resolve(JSObject().apply { put("running", false) })
+                }
+            } catch (t: Throwable) {
+                MaamVpnService.pendingStopCallback = null
+                invoke.reject(t.message ?: "VPN stop failed")
+            }
+        }
+    }
+
+    @Command
+    fun vpnStatus(invoke: Invoke) {
+        val running = MaamVpnService.establishedFd > 0
+        invoke.resolve(JSObject().apply {
+            put("running", running)
+            put("fd", if (running) MaamVpnService.establishedFd else 0)
+        })
     }
 
     private fun computeSha256Hex(file: File): String {

@@ -10,6 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
 const POOL_COOLDOWN: Duration = Duration::from_secs(60);
@@ -202,6 +203,7 @@ type PoolListenerEntry = (
   Arc<AtomicBool>,
   Arc<AtomicBool>,
   Arc<AtomicU64>,
+  Option<tokio::sync::oneshot::Sender<()>>,
 );
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
 
@@ -229,7 +231,7 @@ pub fn invalidate_unreachable_pool_listeners() {
     };
     guard
       .iter()
-      .filter_map(|(k, (u, _, _, alive, checked))| {
+      .filter_map(|(k, (u, _, _, alive, checked, _))| {
         Some((k.clone(), u.port()?, Arc::clone(alive), Arc::clone(checked)))
       })
       .collect()
@@ -247,8 +249,11 @@ pub fn invalidate_unreachable_pool_listeners() {
   if !dead_keys.is_empty() {
     if let Ok(mut guard) = map.lock() {
       for key in dead_keys {
-        if let Some((_, _, _, alive, _)) = guard.get(&key) {
+        if let Some((_, _, _, alive, _, shutdown)) = guard.get_mut(&key) {
           if !alive.load(Ordering::Acquire) {
+            if let Some(tx) = shutdown.take() {
+              let _ = tx.send(());
+            }
             guard.remove(&key);
           }
         }
@@ -267,7 +272,7 @@ pub fn is_dynamic_rotating_proxy(proxy_url: &url::Url) -> bool {
   let Ok(guard) = map.lock() else {
     return false;
   };
-  guard.values().any(|(local_url, _, dyn_flag, alive, _)| {
+  guard.values().any(|(local_url, _, dyn_flag, alive, _, _)| {
     alive.load(Ordering::Acquire)
       && local_url.as_str() == proxy_url.as_str()
       && dyn_flag.load(Ordering::Relaxed)
@@ -286,7 +291,7 @@ pub fn resolve_pool_http_proxy(
   }
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
-  if let Some((local_url, state_arc, dyn_flag, alive, last_checked_ms)) = guard.get(account_uuid) {
+  if let Some((local_url, state_arc, dyn_flag, alive, last_checked_ms, _)) = guard.get(account_uuid) {
     #[cfg_attr(not(target_os = "ios"), allow(unused_mut))]
     let mut still_alive = alive.load(Ordering::Acquire);
     #[cfg(target_os = "ios")]
@@ -333,7 +338,11 @@ pub fn resolve_pool_http_proxy(
       }
       return Ok(url_clone);
     }
-    guard.remove(account_uuid);
+    if let Some((_, _, _, _, _, shutdown)) = guard.remove(account_uuid) {
+      if let Some(tx) = shutdown {
+        let _ = tx.send(());
+      }
+    }
   }
 
   let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -350,6 +359,7 @@ pub fn resolve_pool_http_proxy(
   let dyn_flag = Arc::new(AtomicBool::new(dynamic_rotating));
   let alive = Arc::new(AtomicBool::new(true));
   let alive_for_task = Arc::clone(&alive);
+  let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   let state_arc = Arc::new(RwLock::new(PoolRouteState::new(
     account_uuid,
     pool_id,
@@ -365,19 +375,24 @@ pub fn resolve_pool_http_proxy(
     };
     let mut consecutive_errs: u32 = 0;
     loop {
-      match listener.accept().await {
-        Ok((stream, _)) => {
-          consecutive_errs = 0;
-          let st = Arc::clone(&state_for_task);
-          tauri::async_runtime::spawn(async move {
-            let _ = handle_pool_client(stream, st).await;
-          });
+      tokio::select! {
+        _ = &mut shutdown_rx => break,
+        res = listener.accept() => {
+          match res {
+            Ok((stream, _)) => {
+              consecutive_errs = 0;
+              let st = Arc::clone(&state_for_task);
+              tauri::async_runtime::spawn(async move {
+                let _ = handle_pool_client(stream, st).await;
+              });
+            }
+            Err(err) if is_transient_accept_error(&err) && consecutive_errs < 32 => {
+              consecutive_errs += 1;
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => break,
+          }
         }
-        Err(err) if is_transient_accept_error(&err) && consecutive_errs < 32 => {
-          consecutive_errs += 1;
-          tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Err(_) => break,
       }
     }
     alive_for_task.store(false, Ordering::Release);
@@ -391,6 +406,7 @@ pub fn resolve_pool_http_proxy(
       dyn_flag,
       alive,
       Arc::new(AtomicU64::new(now_unix_ms())),
+      Some(shutdown_tx),
     ),
   );
   Ok(local_url)
@@ -410,7 +426,7 @@ pub fn update_account_pool_route_if_present(
     let Ok(guard) = map.lock() else {
       return;
     };
-    let Some((_, state_arc, dyn_flag, _, _)) = guard.get(account_uuid) else {
+    let Some((_, state_arc, dyn_flag, _, _, _)) = guard.get(account_uuid) else {
       return;
     };
     (Arc::clone(state_arc), Arc::clone(dyn_flag))
@@ -503,9 +519,9 @@ pub async fn connect_proxied_tcp(
   let connect_req = format!(
     "CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n\r\n"
   );
-  stream
-    .write_all(connect_req.as_bytes())
+  tokio::time::timeout(CONNECT_TIMEOUT, stream.write_all(connect_req.as_bytes()))
     .await
+    .map_err(|_| "发送代理 CONNECT 超时".to_string())?
     .map_err(|e| format!("发送代理 CONNECT 失败: {e}"))?;
   let (resp_buf, resp_end) = read_http_head(&mut stream).await?;
   let status_line = std::str::from_utf8(&resp_buf[..resp_end])
@@ -531,7 +547,7 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: b
   let Ok(guard) = map.lock() else {
     return;
   };
-  for (_, (_, state_arc, dyn_flag, _, _)) in guard.iter() {
+  for (_, (_, state_arc, dyn_flag, _, _, _)) in guard.iter() {
     let pid = pool_id.to_string();
     let list = proxies.to_vec();
     match state_arc.try_write() {
@@ -551,6 +567,67 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: b
             w.update_proxies(None, &pid, list, None, dynamic_rotating);
           }
         });
+      }
+    }
+  }
+}
+
+pub fn remove_account_pool_route(account_uuid: &str) {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return;
+  };
+  if let Ok(mut guard) = map.lock() {
+    if let Some((_, _, _, alive, _, shutdown)) = guard.remove(account_uuid) {
+      alive.store(false, Ordering::Release);
+      if let Some(tx) = shutdown {
+        let _ = tx.send(());
+      }
+    }
+  }
+}
+
+pub fn remove_pool_routes(pool_id: &str) {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let keys: Vec<String> = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    guard
+      .iter()
+      .filter_map(|(key, (_, state, _, _, _, _))| {
+        state
+          .try_read()
+          .ok()
+          .filter(|w| w.pool_id == pool_id)
+          .map(|_| key.clone())
+      })
+      .collect()
+  };
+  for key in keys {
+    remove_account_pool_route(&key);
+  }
+}
+
+pub fn shutdown_local_proxies() {
+  if let Some(map) = BRIDGE_MAP.get() {
+    if let Ok(mut guard) = map.lock() {
+      for (_, mut entry) in guard.drain() {
+        entry.alive.store(false, Ordering::Release);
+        if let Some(tx) = entry.shutdown.take() {
+          let _ = tx.send(());
+        }
+      }
+    }
+  }
+  if let Some(map) = POOL_ACCOUNT_MAP.get() {
+    if let Ok(mut guard) = map.lock() {
+      for (_, (_, _, _, alive, _, shutdown)) in guard.drain() {
+        alive.store(false, Ordering::Release);
+        if let Some(tx) = shutdown {
+          let _ = tx.send(());
+        }
       }
     }
   }
@@ -706,9 +783,9 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(Vec<u8>
   let mut buf = Vec::with_capacity(2048);
   let mut chunk = [0u8; 2048];
   loop {
-    let n = stream
-      .read(&mut chunk)
+    let n = tokio::time::timeout(CONNECT_TIMEOUT, stream.read(&mut chunk))
       .await
+      .map_err(|_| "读取代理请求超时".to_string())?
       .map_err(|e| format!("读取代理请求失败: {e}"))?;
     if n == 0 {
       return Err("客户端提前断开连接".to_string());
@@ -792,6 +869,20 @@ async fn connect_upstream(upstream: &url::Url) -> Result<Box<dyn ProxyStream>, S
 }
 
 async fn socks5_handshake_connect<S: AsyncRead + AsyncWrite + Unpin>(
+  stream: &mut S,
+  upstream: &url::Url,
+  target_host: &str,
+  target_port: u16,
+) -> Result<(), String> {
+  tokio::time::timeout(
+    CONNECT_TIMEOUT,
+    socks5_handshake_connect_inner(stream, upstream, target_host, target_port),
+  )
+  .await
+  .map_err(|_| "SOCKS5 握手超时".to_string())?
+}
+
+async fn socks5_handshake_connect_inner<S: AsyncRead + AsyncWrite + Unpin>(
   stream: &mut S,
   upstream: &url::Url,
   target_host: &str,
@@ -933,6 +1024,21 @@ fn expand_per_connection_rand_placeholder(upstream: &url::Url) -> Cow<'_, url::U
 }
 
 async fn connect_upstream_for_request(
+  upstream: &url::Url,
+  head_str: &str,
+  method: &str,
+  target: &str,
+  version: &str,
+) -> Result<(Box<dyn ProxyStream>, bool, Vec<u8>), String> {
+  tokio::time::timeout(
+    HANDSHAKE_TIMEOUT,
+    connect_upstream_for_request_inner(upstream, head_str, method, target, version),
+  )
+  .await
+  .map_err(|_| "连接上游代理超时".to_string())?
+}
+
+async fn connect_upstream_for_request_inner(
   upstream: &url::Url,
   head_str: &str,
   method: &str,

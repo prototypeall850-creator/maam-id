@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-vpn-save-settings"
+description = "Enables the vpn_save_settings command without any pre-configured scope."
+commands.allow = ["vpn_save_settings"]
+
+[[permission]]
+identifier = "deny-vpn-save-settings"
+description = "Denies the vpn_save_settings command without any pre-configured scope."
+commands.deny = ["vpn_save_settings"]

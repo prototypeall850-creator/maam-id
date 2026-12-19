@@ -23,6 +23,8 @@ Atribusi dan lisensi Apache-2.0 tetap dipertahankan di `LICENSE` dan `NOTICE`.
 - Chat langsung dan kolaborasi beberapa akun AI dalam grup.
 - Import Cookie dan pengelolaan status login akun.
 - Proxy per akun, proxy pool, rotasi node, dan pemeriksaan koneksi.
+- VPN Sistem Android (VpnService + TUN sing-box gvisor) dengan pilihan node, IPv6, MTU, dan daftar aplikasi dikecualikan.
+- Ambil proxy gratis otomatis (moderasi + tes latency) dan auto-refresh pool tiap 6 jam.
 - Pengaturan zona waktu per akun untuk kebutuhan layanan seperti Muse.
 - Preset zona waktu: **Tokyo, Singapore, New York, Los Angeles, London**.
 - Sinkronisasi terenkripsi melalui self-hosted server, WebDAV, LAN, atau file.

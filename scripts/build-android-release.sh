@@ -34,6 +34,17 @@ log "Menyiapkan toolchain Android"
 
 TARGET="${MAAM_ANDROID_TARGET:-aarch64}"
 
+case "$TARGET" in
+  aarch64) default_singbox_abi="arm64-v8a" ;;
+  armv7) default_singbox_abi="armeabi-v7a" ;;
+  x86_64) default_singbox_abi="x86_64" ;;
+  i686) default_singbox_abi="x86" ;;
+  *) default_singbox_abi="" ;;
+esac
+if [[ -n "$default_singbox_abi" && -z "${MAAM_SINGBOX_ABIS:-}" ]]; then
+  export MAAM_SINGBOX_ABIS="$default_singbox_abi"
+fi
+
 if [[ -n "${JAVA_HOME:-}" ]]; then
   export PATH="$JAVA_HOME/bin:$PATH"
 fi

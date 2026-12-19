@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-vpn-test-exit-ip"
+description = "Enables the vpn_test_exit_ip command without any pre-configured scope."
+commands.allow = ["vpn_test_exit_ip"]
+
+[[permission]]
+identifier = "deny-vpn-test-exit-ip"
+description = "Denies the vpn_test_exit_ip command without any pre-configured scope."
+commands.deny = ["vpn_test_exit_ip"]

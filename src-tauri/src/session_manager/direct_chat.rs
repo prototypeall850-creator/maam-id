@@ -53,13 +53,19 @@ impl SessionManager {
     store: &AccountsStoreFile,
     raw_pid: &str,
     raw_uuid: &str,
-  ) -> Option<ResolvedBrainTarget> {
-    let pid = ProviderId::parse(raw_pid)?;
-    let norm_uuid = normalize_uuid(raw_uuid)?;
-    let acc = store.accounts.iter().find(|a| {
+  ) -> Result<Option<ResolvedBrainTarget>, String> {
+    let Some(pid) = ProviderId::parse(raw_pid) else {
+      return Ok(None);
+    };
+    let Some(norm_uuid) = normalize_uuid(raw_uuid) else {
+      return Ok(None);
+    };
+    let Some(acc) = store.accounts.iter().find(|a| {
       a.provider_id == pid && a.uuid == norm_uuid && a.auth_state != AuthState::LoggedOut
-    })?;
-    let proxy_url = Self::resolve_account_effective_proxy(store, acc).ok().flatten();
+    }) else {
+      return Ok(None);
+    };
+    let proxy_url = Self::resolve_account_effective_proxy(store, acc)?;
     let timezone = acc.timezone.clone().or_else(|| {
       acc.proxy_pool_id.as_deref().and_then(|pool_id| {
         store
@@ -69,14 +75,14 @@ impl SessionManager {
           .and_then(|p| p.timezone.clone())
       })
     });
-    Some(ResolvedBrainTarget::Protocol {
+    Ok(Some(ResolvedBrainTarget::Protocol {
       account: acc.clone(),
       proxy_url,
       timezone,
-    })
+    }))
   }
 
-  pub(crate) fn resolve_local_brain_targets(store: &AccountsStoreFile) -> Vec<ResolvedBrainTarget> {
+  pub(crate) fn resolve_local_brain_targets(store: &AccountsStoreFile) -> Result<Vec<ResolvedBrainTarget>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for raw in &store.settings.computer_use.local_brain_agent_keys {
@@ -94,7 +100,7 @@ impl SessionManager {
             out.push(ResolvedBrainTarget::External(ext.clone()));
           }
         }
-      } else if let Some(target) = Self::resolve_protocol_brain_target(store, prefix, id) {
+      } else if let Some(target) = Self::resolve_protocol_brain_target(store, prefix, id)? {
         if let ResolvedBrainTarget::Protocol { ref account, .. } = target {
           let dedup = format!("{}:{}", account.provider_id.as_str(), account.uuid);
           if seen.insert(dedup) {
@@ -117,7 +123,7 @@ impl SessionManager {
         }
       }
     }
-    out
+    Ok(out)
   }
 
   fn prepare_direct_external_or_brain_send(
@@ -131,7 +137,7 @@ impl SessionManager {
       .find(|e| e.account_key() == *key)
       .cloned();
     if crate::storage::is_local_brain_channel_key(key) {
-      let brain_targets = Self::resolve_local_brain_targets(&locked.store);
+      let brain_targets = Self::resolve_local_brain_targets(&locked.store)?;
       let alias = ext_opt
         .as_ref()
         .map(|e| e.name.clone())
@@ -2162,7 +2168,31 @@ impl SessionManager {
         brain_targets
       } else if external_agent.is_none() && crate::storage::is_local_brain_channel_key(&key) {
         let locked = mgr.inner.lock().await;
-        Self::resolve_local_brain_targets(&locked.store)
+        match Self::resolve_local_brain_targets(&locked.store) {
+          Ok(targets) => targets,
+          Err(err) => {
+            drop(locked);
+            if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+              map.remove(&cancel_key);
+            }
+            mgr
+              .update_direct_reply(
+                &app_handle,
+                &key.provider_id,
+                &key.uuid,
+                &assistant_msg_id,
+                GroupReplyStatus::Error,
+                None,
+                Some(Some(err)),
+                None,
+                None,
+                Some(None),
+                true,
+              )
+              .await;
+            return;
+          }
+        }
       } else {
         Vec::new()
       };

@@ -752,7 +752,17 @@ impl SessionManager {
             }
         }) {
           if let Some(spec) = resolve_provider(&acc.provider_id) {
-            let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+            let proxy = match Self::resolve_account_effective_proxy(&locked.store, acc) {
+              Ok(proxy) => proxy,
+              Err(err) => {
+                eprintln!(
+                  "[smoke] skip {} ({}): {err}",
+                  acc.provider_id.as_str(),
+                  acc.alias
+                );
+                continue;
+              }
+            };
             picked.push((
               acc.provider_id.clone(),
               acc.uuid.clone(),
@@ -2103,24 +2113,46 @@ impl SessionManager {
               })
               .unwrap_or_default();
             let base_key = base_account_key(member_key);
-            let proxy_url = {
+            let proxy_result = {
               let locked = self.inner.lock().await;
               Self::find_group_member_account_locked(&locked, member_key)
-                .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+                .map(|acc| Self::resolve_account_effective_proxy(&locked.store, acc))
             };
             let cookie_header = self
               .read_protocol_cookie_header_for_key(app, &base_key)
               .await
               .unwrap_or_default();
-            let (clean_text, cached_media) = self
-              .process_reply_text_and_media(
-                final_text,
-                collected_media,
-                &base_key.provider_id,
-                proxy_url.as_ref(),
-                &cookie_header,
-              )
-              .await;
+            let (clean_text, cached_media) = match proxy_result {
+              Some(Ok(proxy_url)) => {
+                self
+                  .process_reply_text_and_media(
+                    final_text,
+                    collected_media,
+                    &base_key.provider_id,
+                    proxy_url.as_ref(),
+                    &cookie_header,
+                  )
+                  .await
+              }
+              Some(Err(err)) => {
+                eprintln!(
+                  "[group] skip media cache for {}: {err}",
+                  base_key.uuid
+                );
+                (final_text, Vec::new())
+              }
+              None => {
+                self
+                  .process_reply_text_and_media(
+                    final_text,
+                    collected_media,
+                    &base_key.provider_id,
+                    None,
+                    &cookie_header,
+                  )
+                  .await
+              }
+            };
             if !cached_media.is_empty() {
               self
                 .update_group_message_media(app, group_id, msg_id, cached_media)

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-free-proxy-settings"
+description = "Enables the update_free_proxy_settings command without any pre-configured scope."
+commands.allow = ["update_free_proxy_settings"]
+
+[[permission]]
+identifier = "deny-update-free-proxy-settings"
+description = "Denies the update_free_proxy_settings command without any pre-configured scope."
+commands.deny = ["update_free_proxy_settings"]

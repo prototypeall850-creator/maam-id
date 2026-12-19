@@ -1,5 +1,13 @@
 use super::*;
 
+fn expand_rand_for_probe(raw: &str) -> String {
+  if !raw.contains("{rand}") && !raw.contains("{RAND}") {
+    return raw.to_string();
+  }
+  let rand_hex: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+  raw.replace("{rand}", &rand_hex).replace("{RAND}", &rand_hex)
+}
+
 impl SessionManager {
   pub async fn select_provider(
     self: &Arc<Self>,
@@ -251,7 +259,14 @@ impl SessionManager {
 
     let needs_singbox_sync = effective_via_relay || clean_pool_id.is_some();
     if needs_singbox_sync {
-      let _ = self.sync_singbox_runtime(app).await;
+      if let Err(err) = self.sync_singbox_runtime(app).await {
+        let mut locked = self.inner.lock().await;
+        locked.store.accounts.retain(|a| {
+          !(a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
+        });
+        locked.persist_or_notify(MessageWrites::Unchanged);
+        return Err(err);
+      }
       if clean_pool_id.is_some() {
         let locked = self.inner.lock().await;
         if let Some(acc) = locked
@@ -713,7 +728,19 @@ impl SessionManager {
         let app_data_dir = locked.app_data_dir.clone();
         let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
         drop(locked);
-        let _ = self.sync_singbox_runtime(app).await;
+        if let Err(err) = self.sync_singbox_runtime(app).await {
+          let mut locked = self.inner.lock().await;
+          if let Some(acc) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+          {
+            *acc = previous;
+          }
+          locked.persist_or_notify(MessageWrites::Unchanged);
+          return Err(err);
+        }
         return self
           .open_desktop_session(app, account, app_data_dir, next_seq, view_instance_id, false)
           .await;
@@ -739,7 +766,19 @@ impl SessionManager {
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     if proxy_changed {
-      let _ = self.sync_singbox_runtime(app).await;
+      if let Err(err) = self.sync_singbox_runtime(app).await {
+        let mut locked = self.inner.lock().await;
+        if let Some(acc) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+        {
+          *acc = previous;
+        }
+        locked.persist_or_notify(MessageWrites::Unchanged);
+        return Err(err);
+      }
     }
     Ok(snap)
   }
@@ -1096,8 +1135,9 @@ impl SessionManager {
     app: &AppHandle,
     pool_id: &str,
   ) -> Result<ManagerSnapshot, String> {
-    let snap = {
+    let (snap, previous, affected_uuids) = {
       let mut locked = self.inner.lock().await;
+      let previous = locked.store.clone();
       locked.store.proxy_pools.retain(|p| p.id != pool_id);
       if locked.store.settings.relay_proxy.pool_id.as_deref() == Some(pool_id) {
         locked.store.settings.relay_proxy.pool_id = None;
@@ -1114,17 +1154,22 @@ impl SessionManager {
         }
       }
       let mut affected_keys = Vec::new();
+      let mut affected_uuids = Vec::new();
       for acc in &mut locked.store.accounts {
         if acc.proxy_pool_id.as_deref() == Some(pool_id) {
           acc.proxy_pool_id = None;
           acc.proxy_pool_node_id = None;
+          affected_uuids.push(acc.uuid.clone());
           affected_keys.push(AccountKey {
             provider_id: acc.provider_id.clone(),
             uuid: acc.uuid.clone(),
           });
         }
       }
-      locked.persist_metadata()?;
+      if let Err(err) = locked.persist_metadata() {
+        locked.store = previous;
+        return Err(err);
+      }
       self.mark_store_dirty();
       #[cfg(desktop)]
       for key in affected_keys {
@@ -1135,10 +1180,19 @@ impl SessionManager {
       }
       #[cfg(not(desktop))]
       let _ = app;
-      Self::snapshot_from_locked(&locked)
+      (Self::snapshot_from_locked(&locked), previous, affected_uuids)
     };
 
-    let _ = self.sync_singbox_runtime(app).await;
+    if let Err(err) = self.sync_singbox_runtime(app).await {
+      let mut locked = self.inner.lock().await;
+      locked.store = previous;
+      locked.persist_or_notify(MessageWrites::Unchanged);
+      return Err(err);
+    }
+    crate::proxy_bridge::remove_pool_routes(pool_id);
+    for uuid in affected_uuids {
+      crate::proxy_bridge::remove_account_pool_route(&uuid);
+    }
     Ok(snap)
   }
 
@@ -1176,7 +1230,7 @@ impl SessionManager {
       return Err("启用前置线路中转时，请选择代理池节点或填写有效代理地址".to_string());
     }
 
-    let snap = {
+    let (snap, prev_relay) = {
       let mut locked = self.inner.lock().await;
       if let Some(ref pid) = clean_pool_id {
         if !locked.store.proxy_pools.iter().any(|p| &p.id == pid) {
@@ -1230,10 +1284,15 @@ impl SessionManager {
       } else {
         "已关闭全局前置线路中转代理".to_string()
       });
-      Self::snapshot_from_locked(&locked)
+      (Self::snapshot_from_locked(&locked), prev)
     };
 
-    self.sync_singbox_runtime(app).await?;
+    if let Err(err) = self.sync_singbox_runtime(app).await {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.relay_proxy = prev_relay;
+      locked.persist_or_notify(MessageWrites::Unchanged);
+      return Err(err);
+    }
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -1369,7 +1428,7 @@ impl SessionManager {
               &acc.uuid,
               Some(&acc.alias),
               acc.proxy_session_nonce.as_deref(),
-              true,
+              false,
             ));
           }
           for u in crate::singbox_sidecar::get_pool_local_proxies(&pool.id) {
@@ -1391,7 +1450,7 @@ impl SessionManager {
           &acc.uuid,
           Some(&acc.alias),
           acc.proxy_session_nonce.as_deref(),
-          true,
+          false,
         ));
       }
     }
@@ -1406,7 +1465,8 @@ impl SessionManager {
       tasks.push(tokio::spawn(async move {
         #[cfg(mobile)]
         let _permit = health_limit.acquire_owned().await;
-        let res = match platform::test_account_proxy(&target, &proxy).await {
+        let probe_proxy = expand_rand_for_probe(&proxy);
+        let res = match platform::test_account_proxy(&target, &probe_proxy).await {
           Ok(r) => (r.ok, Some(r.latency_ms), r.message),
           Err(e) => (false, None, e),
         };
@@ -1440,7 +1500,7 @@ impl SessionManager {
                   &acc.uuid,
                   Some(&acc.alias),
                   acc.proxy_session_nonce.as_deref(),
-                  true,
+                  false,
                 );
                 (Some(manual_raw.to_string()), Some(resolved))
               } else {
@@ -1480,7 +1540,7 @@ impl SessionManager {
               &acc.uuid,
               Some(&acc.alias),
               acc.proxy_session_nonce.as_deref(),
-              true,
+              false,
             );
             if let Some((ok, ms, msg)) = result_map.get(&resolved_p) {
               if *ok {
@@ -1597,7 +1657,7 @@ impl SessionManager {
           &acc.uuid,
           Some(&acc.alias),
           acc.proxy_session_nonce.as_deref(),
-          true,
+          false,
         );
         let (ok, latency_ms, message) = result_map
           .get(&resolved_single)
@@ -2312,7 +2372,7 @@ impl SessionManager {
     self.invalidate_windows_protocol_cookie_cache(&key);
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
 
-    let (closed_desktop_view, removed_via_relay, profile_dir_for_dot) = {
+    let (closed_desktop_view, removed_via_relay, removed_from_pool, profile_dir_for_dot, previous_store) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
@@ -2325,7 +2385,9 @@ impl SessionManager {
         .ok_or_else(|| "账号归属核对失败，未找到该账号".to_string())?;
 
       let previous = locked.store.clone();
-      let removed_via_relay = locked.store.accounts.remove(idx).proxy_via_relay;
+      let removed_record = locked.store.accounts.remove(idx);
+      let removed_via_relay = removed_record.proxy_via_relay;
+      let removed_from_pool = removed_record.proxy_pool_id.is_some();
       locked.store.cue_direct_chats.retain(|chat| {
         chat.account_uuid != uuid || chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) != &provider_id
       });
@@ -2353,7 +2415,6 @@ impl SessionManager {
         locked.store = previous;
         return Err(error);
       }
-      drop(previous);
       self.mark_store_dirty();
       #[cfg(desktop)]
       locked
@@ -2403,12 +2464,12 @@ impl SessionManager {
           false
         };
         let pdir = locked.app_data_dir.join("profiles").join(&uuid);
-        (closed, removed_via_relay, pdir)
+        (closed, removed_via_relay, removed_from_pool, pdir, previous)
       }
       #[cfg(not(desktop))]
       {
         let pdir = locked.app_data_dir.join("profiles").join(&uuid);
-        (false, removed_via_relay, pdir)
+        (false, removed_via_relay, removed_from_pool, pdir, previous)
       }
     };
 
@@ -2426,8 +2487,14 @@ impl SessionManager {
       locked.persist_or_notify(MessageWrites::Unchanged);
     }
 
-    if removed_via_relay {
-      let _ = self.sync_singbox_runtime(app).await;
+    crate::proxy_bridge::remove_account_pool_route(&uuid);
+    if removed_via_relay || removed_from_pool {
+      if let Err(err) = self.sync_singbox_runtime(app).await {
+        let mut locked = self.inner.lock().await;
+        locked.store = previous_store;
+        locked.persist_or_notify(MessageWrites::Unchanged);
+        return Err(err);
+      }
     }
     Ok(self.get_snapshot().await)
   }
@@ -2589,5 +2656,218 @@ impl SessionManager {
     }
     self.mark_store_dirty();
     Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn save_vpn_settings(
+    &self,
+    _app: &AppHandle,
+    config: crate::storage::VpnConfig,
+  ) -> Result<ManagerSnapshot, String> {
+    let normalized = crate::storage::VpnConfig {
+      auto_connect: config.auto_connect,
+      pool_id: config.pool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+      node_id: config.node_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+      manual_url: config.manual_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+      enable_ipv6: config.enable_ipv6,
+      dns_server: config.dns_server.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+      mtu: if config.mtu >= 1280 {
+        config.mtu.min(65535)
+      } else {
+        9000
+      },
+      bypass_packages: config
+        .bypass_packages
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect(),
+    };
+    let mut locked = self.inner.lock().await;
+    let previous = locked.store.settings.vpn.clone();
+    locked.store.settings.vpn = normalized;
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.settings.vpn = previous;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn start_vpn(
+    &self,
+    app: &AppHandle,
+  ) -> Result<crate::vpn_runtime::VpnStatusInfo, String> {
+    let (cfg, pools) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.vpn.clone(),
+        locked.store.proxy_pools.clone(),
+      )
+    };
+    crate::vpn_runtime::start(app, &cfg, &pools).await
+  }
+
+  pub async fn stop_vpn(
+    &self,
+    app: &AppHandle,
+  ) -> Result<crate::vpn_runtime::VpnStatusInfo, String> {
+    crate::vpn_runtime::stop(app).await?;
+    Ok(crate::vpn_runtime::status(app).await)
+  }
+
+  pub async fn vpn_status(&self, app: &AppHandle) -> crate::vpn_runtime::VpnStatusInfo {
+    crate::vpn_runtime::status(app).await
+  }
+
+  pub async fn vpn_test_exit_ip(&self) -> Result<serde_json::Value, String> {
+    crate::vpn_runtime::test_exit_ip().await
+  }
+
+  pub async fn fetch_free_proxies(
+    &self,
+    sources: Option<Vec<String>>,
+    max_nodes: Option<u16>,
+    only_alive: Option<bool>,
+  ) -> Result<crate::free_proxy::FreeProxyFetchResult, String> {
+    let (cfg_sources, cfg_max_nodes, cfg_only_alive) = {
+      let locked = self.inner.lock().await;
+      let cfg = &locked.store.settings.free_proxy;
+      (cfg.sources.clone(), cfg.max_nodes, cfg.only_alive)
+    };
+    let effective_sources = sources.unwrap_or(cfg_sources);
+    let effective_max = max_nodes.unwrap_or(cfg_max_nodes);
+    let effective_only = only_alive.unwrap_or(cfg_only_alive);
+    let result = crate::free_proxy::fetch_free_proxies(
+      &effective_sources,
+      effective_max as usize,
+      effective_only,
+    )
+    .await?;
+    let mut locked = self.inner.lock().await;
+    locked.store.settings.free_proxy.last_fetch_at = result.fetched_at_ms;
+    locked.persist_or_notify(MessageWrites::Unchanged);
+    Ok(result)
+  }
+
+  pub async fn update_free_proxy_settings(
+    &self,
+    _app: &AppHandle,
+    pool_id: Option<&str>,
+    auto_refresh_hours: Option<u16>,
+    max_nodes: Option<u16>,
+    only_alive: Option<bool>,
+    sources: Option<Vec<String>>,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    let previous = locked.store.settings.free_proxy.clone();
+    if let Some(raw) = pool_id {
+      let clean = raw.trim();
+      locked.store.settings.free_proxy.pool_id = if clean.is_empty() {
+        None
+      } else {
+        Some(clean.to_string())
+      };
+    }
+    if let Some(hours) = auto_refresh_hours {
+      locked.store.settings.free_proxy.auto_refresh_hours = hours.min(168);
+    }
+    if let Some(nodes) = max_nodes {
+      locked.store.settings.free_proxy.max_nodes = nodes.clamp(1, 200);
+    }
+    if let Some(only) = only_alive {
+      locked.store.settings.free_proxy.only_alive = only;
+    }
+    if let Some(list) = sources {
+      locked.store.settings.free_proxy.sources = list
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    }
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.settings.free_proxy = previous;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub(crate) fn spawn_free_proxy_refresher(self: &Arc<Self>, app: AppHandle) {
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1800));
+      interval.tick().await;
+      loop {
+        interval.tick().await;
+        let plan = {
+          let locked = mgr.inner.lock().await;
+          let cfg = locked.store.settings.free_proxy.clone();
+          if cfg.auto_refresh_hours == 0 {
+            continue;
+          }
+          let Some(pool_id) = cfg.pool_id.clone().filter(|s| !s.trim().is_empty()) else {
+            continue;
+          };
+          let due = now_ms().saturating_sub(cfg.last_fetch_at)
+            >= (cfg.auto_refresh_hours as u64).saturating_mul(3_600_000);
+          if !due {
+            continue;
+          }
+          Some((cfg, pool_id))
+        };
+        let Some((cfg, pool_id)) = plan else {
+          continue;
+        };
+        let result = match crate::free_proxy::fetch_free_proxies(
+          &cfg.sources,
+          cfg.max_nodes as usize,
+          true,
+        )
+        .await
+        {
+          Ok(result) => result,
+          Err(err) => {
+            eprintln!("[free-proxy] auto refresh failed: {err}");
+            continue;
+          }
+        };
+        let alive: Vec<String> = result
+          .proxies
+          .iter()
+          .filter(|item| item.ok)
+          .map(|item| item.proxy.clone())
+          .collect();
+        if alive.is_empty() {
+          continue;
+        }
+        let mut locked = mgr.inner.lock().await;
+        let previous_proxies = locked
+          .store
+          .proxy_pools
+          .iter()
+          .find(|p| p.id == pool_id)
+          .map(|p| p.proxies.clone());
+        let Some(previous_proxies) = previous_proxies else {
+          continue;
+        };
+        if let Some(pool) = locked.store.proxy_pools.iter_mut().find(|p| p.id == pool_id) {
+          pool.proxies = alive;
+          pool.updated_at_ms = now_ms();
+        }
+        let previous_last = locked.store.settings.free_proxy.last_fetch_at;
+        locked.store.settings.free_proxy.last_fetch_at = result.fetched_at_ms;
+        if let Err(err) = locked.persist_metadata() {
+          if let Some(pool) = locked.store.proxy_pools.iter_mut().find(|p| p.id == pool_id) {
+            pool.proxies = previous_proxies;
+          }
+          locked.store.settings.free_proxy.last_fetch_at = previous_last;
+          eprintln!("[free-proxy] persist failed: {err}");
+          continue;
+        }
+        drop(locked);
+        mgr.mark_store_dirty();
+        let _ = mgr.sync_singbox_runtime(&app).await;
+      }
+    });
   }
 }

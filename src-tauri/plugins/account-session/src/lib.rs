@@ -567,6 +567,68 @@ pub async fn save_download(
 }
 
 #[cfg(target_os = "android")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnStartResponse {
+  pub fd: i32,
+  #[serde(default)]
+  pub running: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnStatusResponse {
+  pub running: bool,
+}
+
+#[cfg(target_os = "android")]
+pub async fn prepare_vpn(app: &AppHandle) -> Result<bool, String> {
+  #[derive(Deserialize)]
+  struct Granted {
+    granted: bool,
+  }
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: Granted = bridge
+    .0
+    .run_mobile_plugin_async("prepareVpn", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(resp.granted)
+}
+
+#[cfg(target_os = "android")]
+pub async fn start_vpn_tun(app: &AppHandle, payload: serde_json::Value) -> Result<VpnStartResponse, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("startVpnTun", payload)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn stop_vpn_tun(app: &AppHandle) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>("stopVpnTun", serde_json::json!({}))
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn vpn_status(app: &AppHandle) -> Result<VpnStatusResponse, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("vpnStatus", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
 pub async fn download_and_install_apk(
   app: &AppHandle,
   url: &str,

@@ -101,6 +101,11 @@ import type {
   ProviderInfo,
   ProxyPool,
   ProxyTestResult,
+  VpnConfig,
+  VpnExitTestResult,
+  VpnStatusInfo,
+  FreeProxyFetchResult,
+  FreeProxyTestItem,
   QuotaDetail,
   ScanQrResult,
   SelfHostedDeviceInfo,
@@ -344,23 +349,41 @@ function resolveProxyPoolTestProviderId(
   return fallback;
 }
 
-async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
-  if (proxyHealthInFlight) return;
+function refreshProxyHealth(providerId: ProviderId): Promise<void> {
+  if (proxyHealthInFlight) return Promise.resolve();
   proxyHealthInFlight = true;
-  try {
-    const list = await invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
-      providerId,
+  return invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
+    providerId,
+  })
+    .then((list) => {
+      for (const item of list) {
+        proxyHealthMap.set(proxyHealthKey(item.providerId, item.uuid), item);
+      }
+      if (modal.kind === "none") {
+        rerenderPreservingScroll();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      proxyHealthInFlight = false;
     });
-    for (const item of list) {
-      proxyHealthMap.set(proxyHealthKey(item.providerId, item.uuid), item);
-    }
-    if (modal.kind === "none") {
-      rerenderPreservingScroll();
-    }
-  } catch {
-  } finally {
-    proxyHealthInFlight = false;
-  }
+}
+
+function vpnConfigFromSettingsModal(cur: Extract<ModalMode, { kind: "settings" }>): VpnConfig {
+  const poolId = cur.vpnPoolIdDraft.trim();
+  const mtuRaw = Number(cur.vpnMtu);
+  return {
+    autoConnect: cur.vpnAutoConnect,
+    poolId: poolId || null,
+    nodeId: poolId ? (cur.vpnNodeIdDraft.trim() || null) : null,
+    manualUrl: poolId ? null : (cur.vpnManualUrlDraft.trim() || null),
+    enableIpv6: cur.vpnEnableIpv6,
+    mtu: Number.isFinite(mtuRaw) ? Math.max(1280, Math.min(65535, Math.round(mtuRaw))) : 9000,
+    bypassPackages: cur.vpnBypassPackagesDraft
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean),
+  };
 }
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
@@ -402,6 +425,11 @@ type ModalMode =
       relaySaving?: boolean;
       relayError?: string;
       relaySavedMsg?: string;
+      freeProxyFetching?: boolean;
+      freeProxyResults?: FreeProxyTestItem[];
+      freeProxyError?: string | null;
+      freeProxyNote?: string | null;
+      freeProxyAutoRefresh?: boolean;
     }
   | {
       kind: "group";
@@ -562,6 +590,19 @@ type ModalMode =
       translationTargetLang: string;
       translationSecondaryLang: string;
       translationMuseUuids: string[];
+      vpnAutoConnect: boolean;
+      vpnPoolIdDraft: string;
+      vpnNodeIdDraft: string;
+      vpnManualUrlDraft: string;
+      vpnEnableIpv6: boolean;
+      vpnMtu: number;
+      vpnBypassPackagesDraft: string;
+      vpnBusy?: boolean;
+      vpnStatus?: VpnStatusInfo | null;
+      vpnMessage?: string | null;
+      vpnError?: string | null;
+      vpnExitTest?: VpnExitTestResult | null;
+      vpnTesting?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -8696,6 +8737,98 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : "";
 
     const networkTabHtml = `
+      ${state.platform === "android" ? ((sm: Extract<ModalMode, { kind: "settings" }>) => {
+        const vpnPools = state.proxyPools ?? [];
+        const vpnActivePool = vpnPools.find((p) => p.id === sm.vpnPoolIdDraft.trim());
+        const vpnRunning = Boolean(sm.vpnStatus?.running);
+        const vpnPoolOptions =
+          `<option value="">${tHtml("手动节点（不使用代理池）")}</option>` +
+          vpnPools
+            .map(
+              (p) =>
+                `<option value="${escapeHtml(p.id)}" ${sm.vpnPoolIdDraft.trim() === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`
+            )
+            .join("");
+        const vpnNodeOptions = vpnActivePool
+          ? `<option value="">${tHtml("自动选择首个可用节点")}</option>` +
+            (vpnActivePool.subscriptionNodes ?? [])
+              .filter((n) => n.enabled)
+              .map(
+                (n) =>
+                  `<option value="${escapeHtml(n.id)}" ${sm.vpnNodeIdDraft.trim() === n.id ? "selected" : ""}>${escapeHtml(n.name)} (${escapeHtml(n.protocol)})</option>`
+              )
+              .join("") +
+            vpnActivePool.proxies
+              .map((p) => {
+                const value = `manual:${p}`;
+                return `<option value="${escapeHtml(value)}" ${sm.vpnNodeIdDraft.trim() === value ? "selected" : ""}>${escapeHtml(p)}</option>`;
+              })
+              .join("")
+          : "";
+        const vpnBusy = Boolean(sm.vpnBusy);
+        return `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("系统 VPN（Android 专属）")}</span>
+          <span class="shortcut-status-pill ${vpnRunning ? "ok" : ""}">${vpnRunning ? tHtml("已连接") : tHtml("未连接")}</span>
+        </div>
+        <div class="modal-hint">${tHtml("开启后系统全部应用流量经所选节点转发；本应用账号未单独配置代理时也会走该 VPN 节点。")}</div>
+        <label class="setting-row" for="vpn-auto-connect-checkbox">
+          <span class="setting-label">${tHtml("自动连接")}</span>
+          <input id="vpn-auto-connect-checkbox" class="setting-checkbox" type="checkbox" ${sm.vpnAutoConnect ? "checked" : ""} ${vpnBusy ? "disabled" : ""} />
+        </label>
+        <label class="setting-row" for="vpn-pool-select">
+          <span class="setting-label">${tHtml("VPN 节点来源")}</span>
+          <select id="vpn-pool-select" class="modal-input setting-select" ${vpnBusy ? "disabled" : ""}>
+            ${vpnPoolOptions}
+          </select>
+        </label>
+        ${
+          vpnActivePool
+            ? `<label class="setting-row" for="vpn-pool-node-select">
+          <span class="setting-label">${tHtml("节点")}</span>
+          <select id="vpn-pool-node-select" class="modal-input setting-select" ${vpnBusy ? "disabled" : ""}>
+            ${vpnNodeOptions}
+          </select>
+        </label>`
+            : `<label class="setting-row" for="vpn-manual-url-input">
+          <span class="setting-label">${tHtml("手动节点地址（HTTP / HTTPS / SOCKS5）")}</span>
+          <input id="vpn-manual-url-input" class="modal-input" type="text" value="${escapeHtml(sm.vpnManualUrlDraft)}" placeholder="http:// / https:// / socks5://user:pass@host:port" ${vpnBusy ? "disabled" : ""} />
+        </label>`
+        }
+        <label class="setting-row" for="vpn-enable-ipv6-checkbox">
+          <span class="setting-label">${tHtml("启用 IPv6 双栈")}</span>
+          <input id="vpn-enable-ipv6-checkbox" class="setting-checkbox" type="checkbox" ${sm.vpnEnableIpv6 ? "checked" : ""} ${vpnBusy ? "disabled" : ""} />
+        </label>
+        <label class="setting-row" for="vpn-mtu-input">
+          <span class="setting-label">${tHtml("MTU")}</span>
+          <input id="vpn-mtu-input" class="modal-input" type="number" min="1280" max="65535" value="${escapeHtml(String(sm.vpnMtu))}" ${vpnBusy ? "disabled" : ""} />
+        </label>
+        <label class="setting-row" for="vpn-bypass-packages-input">
+          <span class="setting-label">${tHtml("排除的应用包名（每行一个，不经过 VPN）")}</span>
+          <textarea id="vpn-bypass-packages-input" class="modal-input" rows="2" placeholder="com.example.app" ${vpnBusy ? "disabled" : ""}>${escapeHtml(sm.vpnBypassPackagesDraft)}</textarea>
+        </label>
+        <div class="modal-hint">${tHtml("本应用默认不经过 VPN（避免回环），如需让其他应用直连请填写其包名。")}</div>
+        <div class="setting-field-head">
+          <button id="vpn-toggle-btn" class="btn mini-test-btn primary" type="button" ${vpnBusy || Boolean(sm.saving) ? "disabled" : ""}>${vpnBusy ? tHtml("VPN 连接中...") : vpnRunning ? tHtml("断开 VPN") : tHtml("连接 VPN")}</button>
+          <button id="vpn-test-exit-btn" class="btn mini-test-btn" type="button" ${vpnBusy || Boolean(sm.vpnTesting) || !vpnRunning ? "disabled" : ""}>${sm.vpnTesting ? tHtml("测试中...") : tHtml("测试出口 IP")}</button>
+          <button id="vpn-save-btn" class="btn mini-test-btn" type="button" ${vpnBusy || Boolean(sm.saving) ? "disabled" : ""}>${tHtml("保存 VPN 设置")}</button>
+        </div>
+        ${vpnRunning && sm.vpnStatus?.label ? `<div class="modal-hint">${tHtml("当前节点")}: ${escapeHtml(sm.vpnStatus.label)}</div>` : ""}
+        ${sm.vpnStatus?.error && !sm.vpnError ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(sm.vpnStatus.error))}</div>` : ""}
+        ${sm.vpnError ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(sm.vpnError))}</div>` : ""}
+        ${sm.vpnMessage ? `<div class="modal-hint ok-hint">${escapeHtml(sm.vpnMessage)}</div>` : ""}
+        ${
+          sm.vpnExitTest
+            ? `<div class="proxy-test-box ${sm.vpnExitTest.ok ? "ok" : "err"}">
+          <div>${escapeHtml(sm.vpnExitTest.message ?? (sm.vpnExitTest.ok ? t("已连通") : t("异常")))}</div>
+          ${sm.vpnExitTest.exitIp ? `<div>${tHtml("出口 IP")}: ${escapeHtml(sm.vpnExitTest.exitIp)}${sm.vpnExitTest.exitLocation ? ` (${escapeHtml(sm.vpnExitTest.exitLocation)})` : ""}</div>` : ""}
+        </div>`
+            : ""
+        }
+      </div>
+      `;
+      })(modal) : ""}
       ${supportsProxy ? `
       <div class="setting-field">
         <div class="setting-field-head">
@@ -10528,6 +10661,39 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     : `
                       <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://{account}:TOKEN@127.0.0.1:2260&#10;https://user:pass@proxy.example.com:8443&#10;http://127.0.0.1:17891-17895&#10;socks5://user:pass@1.2.3.4:1080" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
                       <div class="modal-hint">${tHtml("支持纯动态入口（如 socks5://user:pass@host:1000）及模板占位符：{0}（按账号粘性会话，可一键换 IP）、{1}（按连接随机换 IP）", "<code>{session}</code>", "<code>{rand}</code>")}</div>
+                      <div class="setting-field" style="margin-top:8px">
+                        <div class="setting-field-head">
+                          <span class="modal-desc">${tHtml("免费代理自动获取")}</span>
+                          <button id="pool-fetch-free-btn" class="btn mini-test-btn" type="button" ${busyPool || ppModal.freeProxyFetching ? "disabled" : ""}>${ppModal.freeProxyFetching ? tHtml("获取中...") : tHtml("获取免费代理")}</button>
+                        </div>
+                        <div class="modal-hint">${tHtml("从公开免费代理源抓取并测速，只把可用节点加入手动列表；免费代理不稳定且不可信，不适合敏感账号。")}</div>
+                        ${ppModal.freeProxyError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.freeProxyError))}</div>` : ""}
+                        ${ppModal.freeProxyNote ? `<div class="modal-hint ok-hint">${escapeHtml(ppModal.freeProxyNote)}</div>` : ""}
+                        ${
+                          ppModal.freeProxyResults && ppModal.freeProxyResults.length > 0
+                            ? `<div class="pool-sub-list">
+                                ${ppModal.freeProxyResults
+                                  .map(
+                                    (r, idx) =>
+                                      `<label class="pool-sub-item ${r.ok ? "checked" : ""}">
+                                        <input type="checkbox" data-free-proxy-index="${idx}" ${r.ok ? "checked" : ""} ${busyPool ? "disabled" : ""} />
+                                        <span class="pool-proto-tag">${r.ok ? "OK" : "FAIL"}</span>
+                                        <span class="pool-sub-name">${escapeHtml(r.proxy)}</span>
+                                        <span class="modal-hint">${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span>
+                                      </label>`
+                                  )
+                                  .join("")}
+                              </div>
+                              <div class="sync-inline-row">
+                                <button id="pool-free-add-btn" class="btn mini-test-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("将勾选的代理加入手动列表")}</button>
+                              </div>`
+                            : ""
+                        }
+                        <label class="pool-bypass-tun-row">
+                          <input id="pool-free-auto-refresh-checkbox" type="checkbox" ${ppModal.freeProxyAutoRefresh ? "checked" : ""} ${saving ? "disabled" : ""} />
+                          <span>${tHtml("保存此池后每 6 小时自动刷新免费代理（仅保留可用节点）")}</span>
+                        </label>
+                      </div>
                       ${
                         ppModal.testResults && ppModal.testResults.length > 0
                           ? `<div class="pool-test-list">
@@ -19394,8 +19560,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       translationTargetLang: state.settings.translationTargetLang || "zh-CN",
       translationSecondaryLang: state.settings.translationSecondaryLang || "en",
       translationMuseUuids: [...(state.settings.translationMuseUuids ?? [])],
+      vpnAutoConnect: Boolean(state.settings.vpn?.autoConnect),
+      vpnPoolIdDraft: state.settings.vpn?.poolId ?? "",
+      vpnNodeIdDraft: state.settings.vpn?.nodeId ?? "",
+      vpnManualUrlDraft: state.settings.vpn?.manualUrl ?? "",
+      vpnEnableIpv6: Boolean(state.settings.vpn?.enableIpv6),
+      vpnMtu: Math.max(1280, Math.min(65535, state.settings.vpn?.mtu ?? 9000)),
+      vpnBypassPackagesDraft: (state.settings.vpn?.bypassPackages ?? []).join("\n"),
+      vpnStatus: null,
+      vpnMessage: null,
+      vpnError: null,
+      vpnExitTest: null,
     };
     await setModal(openingModal);
+    if (state.platform === "android") {
+      invoke<VpnStatusInfo>("vpn_status")
+        .then((st) => {
+          if (modal === openingModal && modal.kind === "settings") {
+            modal.vpnStatus = st;
+            render();
+          }
+        })
+        .catch(() => {});
+    }
     if (!isMobilePlatform(state.platform)) {
       invoke<BrowserBridgeStatus>("get_browser_bridge_status")
         .then((st) => {
@@ -21048,6 +21235,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       relayManualUrlDraft: relayCfg?.manualUrl ?? "",
       relayBypassTunDraft: relayCfg?.bypassTun ?? true,
       relayEnableIpv6Draft: Boolean(relayCfg?.enableIpv6),
+      freeProxyFetching: false,
+      freeProxyResults: [],
+      freeProxyError: null,
+      freeProxyNote: null,
+      freeProxyAutoRefresh: Boolean(
+        targetPool &&
+          state.settings.freeProxy?.poolId === targetPool.id &&
+          (state.settings.freeProxy?.autoRefreshHours ?? 0) > 0
+      ),
     });
   };
 
@@ -21340,6 +21536,62 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
     });
+    document.querySelector("#pool-fetch-free-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool" || cur.freeProxyFetching) return;
+      cur.freeProxyFetching = true;
+      cur.freeProxyError = null;
+      cur.freeProxyNote = null;
+      render();
+      try {
+        const res = await invoke<FreeProxyFetchResult>("fetch_free_proxies", {
+          sources: null,
+          maxNodes: 50,
+          onlyAlive: false,
+        });
+        if (modal === cur) {
+          cur.freeProxyResults = res.proxies;
+          cur.freeProxyNote = t("已获取 {0} 个候选，{1} 个可用", res.totalFetched, res.aliveCount);
+        }
+      } catch (err) {
+        if (modal === cur) cur.freeProxyError = String(err);
+      } finally {
+        if (modal === cur) {
+          cur.freeProxyFetching = false;
+          render();
+        }
+      }
+    });
+    document.querySelector("#pool-free-add-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool") return;
+      const selectedIdx = new Set(
+        Array.from(document.querySelectorAll<HTMLInputElement>("[data-free-proxy-index]:checked")).map((el) =>
+          Number(el.dataset.freeProxyIndex)
+        )
+      );
+      const picks = (cur.freeProxyResults ?? [])
+        .filter((item, index) => selectedIdx.has(index) && item.ok)
+        .map((item) => item.proxy);
+      if (picks.length === 0) {
+        cur.freeProxyNote = t("请先勾选至少 1 个可用代理");
+        render();
+        return;
+      }
+      const existing = cur.proxiesDraft
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      cur.proxiesDraft = Array.from(new Set([...existing, ...picks])).join("\n");
+      cur.freeProxyNote = t("已加入 {0} 条代理到手动列表", picks.length);
+      render();
+    });
+    document.querySelector<HTMLInputElement>("#pool-free-auto-refresh-checkbox")?.addEventListener("change", (ev) => {
+      if (modal.kind === "proxy-pool") {
+        modal.freeProxyAutoRefresh = (ev.currentTarget as HTMLInputElement).checked;
+      }
+    });
+
     document.querySelector<HTMLInputElement>("#pool-timezone-input")?.addEventListener("input", (e) => {
       if (modal.kind === "proxy-pool") {
         modal.timezoneDraft = (e.currentTarget as HTMLInputElement).value;
@@ -23260,6 +23512,123 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       else set.delete(uuid);
       modal.translationMuseUuids = [...set];
     });
+  });
+
+  document.querySelector<HTMLInputElement>("#vpn-auto-connect-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.vpnAutoConnect = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLSelectElement>("#vpn-pool-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings" || modal.vpnBusy) return;
+    modal.vpnPoolIdDraft = (ev.currentTarget as HTMLSelectElement).value;
+    modal.vpnNodeIdDraft = "";
+    modal.vpnError = null;
+    modal.vpnMessage = null;
+    modal.vpnExitTest = null;
+    render();
+  });
+  document.querySelector<HTMLSelectElement>("#vpn-pool-node-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings" || modal.vpnBusy) return;
+    modal.vpnNodeIdDraft = (ev.currentTarget as HTMLSelectElement).value;
+    modal.vpnError = null;
+  });
+  document.querySelector<HTMLInputElement>("#vpn-manual-url-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "settings") return;
+    modal.vpnManualUrlDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.vpnError = null;
+  });
+  document.querySelector<HTMLInputElement>("#vpn-enable-ipv6-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.vpnEnableIpv6 = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#vpn-mtu-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "settings") return;
+    const value = Number((ev.currentTarget as HTMLInputElement).value);
+    modal.vpnMtu = Number.isFinite(value) ? Math.max(1280, Math.min(65535, Math.round(value))) : 9000;
+  });
+  document.querySelector<HTMLTextAreaElement>("#vpn-bypass-packages-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      modal.vpnBypassPackagesDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+    }
+  });
+  document.querySelector("#vpn-save-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "settings" || cur.vpnBusy || cur.saving) return;
+    cur.vpnBusy = true;
+    cur.vpnError = null;
+    cur.vpnMessage = null;
+    render();
+    try {
+      const nextState = await invoke<ManagerSnapshot>("vpn_save_settings", {
+        config: vpnConfigFromSettingsModal(cur),
+      });
+      snapshot = nextState;
+      if (modal === cur) cur.vpnMessage = t("VPN 设置已保存");
+    } catch (err) {
+      if (modal === cur) cur.vpnError = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.vpnBusy = false;
+        render();
+      }
+    }
+  });
+  document.querySelector("#vpn-toggle-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "settings" || cur.vpnBusy || cur.saving) return;
+    const wasRunning = Boolean(cur.vpnStatus?.running);
+    cur.vpnBusy = true;
+    cur.vpnError = null;
+    cur.vpnMessage = null;
+    cur.vpnExitTest = null;
+    render();
+    try {
+      const savedState = await invoke<ManagerSnapshot>("vpn_save_settings", {
+        config: vpnConfigFromSettingsModal(cur),
+      });
+      snapshot = savedState;
+      const status = wasRunning
+        ? await invoke<VpnStatusInfo>("vpn_stop")
+        : await invoke<VpnStatusInfo>("vpn_start");
+      if (modal === cur) {
+        cur.vpnStatus = status;
+        cur.vpnMessage = status.running ? t("VPN 已连接") : t("VPN 已断开");
+      }
+    } catch (err) {
+      if (modal === cur) {
+        cur.vpnError = String(err);
+        try {
+          cur.vpnStatus = await invoke<VpnStatusInfo>("vpn_status");
+        } catch {
+        }
+      }
+    } finally {
+      if (modal === cur) {
+        cur.vpnBusy = false;
+        render();
+      }
+    }
+  });
+  document.querySelector("#vpn-test-exit-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "settings" || cur.vpnTesting) return;
+    cur.vpnTesting = true;
+    cur.vpnError = null;
+    cur.vpnExitTest = null;
+    render();
+    try {
+      const res = await invoke<VpnExitTestResult>("vpn_test_exit_ip");
+      if (modal === cur) cur.vpnExitTest = res;
+    } catch (err) {
+      if (modal === cur) cur.vpnError = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.vpnTesting = false;
+        render();
+      }
+    }
   });
 
   document.querySelector<HTMLInputElement>("#modal-isolate-proxy-checkbox")?.addEventListener("change", (ev) => {
@@ -25533,6 +25902,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             saved = false;
           }
         }
+        if (saved && state.platform === "android") {
+          try {
+            snapshot = await invoke<ManagerSnapshot>("vpn_save_settings", {
+              config: vpnConfigFromSettingsModal(currentModal),
+            });
+          } catch (vpnErr) {
+            currentModal.error = String(vpnErr);
+            saved = false;
+          }
+        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {
@@ -25728,6 +26107,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           dynamicRotating: currentModal.dynamicRotatingDraft,
           enableIpv6: currentModal.relayEnableIpv6Draft,
         });
+        if (saved) {
+          const savedPoolId =
+            currentModal.poolId ??
+            [...(snapshot?.proxyPools ?? [])]
+              .reverse()
+              .find((p) => p.name === currentModal.nameDraft.trim())?.id ??
+            null;
+          const prevAutoPoolId = state.settings.freeProxy?.poolId ?? null;
+          if (savedPoolId && (currentModal.freeProxyAutoRefresh || prevAutoPoolId === savedPoolId)) {
+            try {
+              snapshot = await invoke<ManagerSnapshot>("update_free_proxy_settings", {
+                poolId: currentModal.freeProxyAutoRefresh
+                  ? savedPoolId
+                  : prevAutoPoolId === savedPoolId
+                    ? ""
+                    : null,
+                autoRefreshHours: currentModal.freeProxyAutoRefresh
+                  ? state.settings.freeProxy?.autoRefreshHours || 6
+                  : prevAutoPoolId === savedPoolId
+                    ? 0
+                    : null,
+              });
+            } catch (freeErr) {
+              currentModal.error = String(freeErr);
+            }
+          }
+        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {

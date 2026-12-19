@@ -190,6 +190,56 @@ export interface RelayProxyConfig {
   enableIpv6?: boolean;
 }
 
+export interface VpnConfig {
+  autoConnect: boolean;
+  poolId?: string | null;
+  nodeId?: string | null;
+  manualUrl?: string | null;
+  enableIpv6?: boolean;
+  dnsServer?: string | null;
+  mtu?: number;
+  bypassPackages?: string[];
+}
+
+export interface VpnStatusInfo {
+  running: boolean;
+  mixedUrl?: string | null;
+  label?: string | null;
+  error?: string | null;
+}
+
+export interface VpnExitTestResult {
+  ok: boolean;
+  latencyMs?: number | null;
+  message?: string | null;
+  exitIp?: string | null;
+  exitLocation?: string | null;
+}
+
+export interface FreeProxyTestItem {
+  proxy: string;
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface FreeProxyFetchResult {
+  proxies: FreeProxyTestItem[];
+  totalFetched: number;
+  aliveCount: number;
+  sourcesUsed: string[];
+  fetchedAtMs: number;
+}
+
+export interface FreeProxyConfig {
+  sources: string[];
+  autoRefreshHours: number;
+  lastFetchAt: number;
+  maxNodes: number;
+  onlyAlive: boolean;
+  poolId?: string | null;
+}
+
 export type ComputerUseApprovalMode = "always_ask" | "auto_gui_ask_shell" | "auto_all";
 
 export interface ComputerUseSettings {
@@ -328,6 +378,8 @@ export interface AppSettings {
   notifyOnlyWhenBackground?: boolean;
   aiNoteAccessEnabled?: boolean;
   relayProxy?: RelayProxyConfig;
+  vpn?: VpnConfig;
+  freeProxy?: FreeProxyConfig;
   webdav?: WebDavConfig;
   browserBridge?: BrowserBridgeConfig;
   computerUse?: ComputerUseSettings;

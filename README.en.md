@@ -19,6 +19,8 @@ Attribution and the Apache-2.0 license are kept in `LICENSE` and `NOTICE`.
 - Direct chat and multi-account group collaboration.
 - Cookie import and login status management.
 - Per-account proxy, proxy pools, node rotation and connectivity checks.
+- Android System VPN (VpnService + sing-box gvisor TUN) with node selection, IPv6, MTU and excluded-app list.
+- Auto-fetch free proxies with latency testing and 6-hour pool auto-refresh.
 - Per-account time zones for services such as Muse.
 - Time zone presets: Tokyo, Singapore, New York, Los Angeles, London.
 - Encrypted sync via self-hosted server, WebDAV, LAN or file.

@@ -15,38 +15,62 @@ use tauri::AppHandle;
 use url::Url;
 
 type Start = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> usize;
+type StartTun = unsafe extern "C" fn(*const c_char, std::os::raw::c_int, *mut c_char, usize) -> usize;
 type Stop = unsafe extern "C" fn(usize);
 type NodeProbe = (String, String, Result<(u64, String), String>);
+
+struct EngineApi {
+  start: Start,
+  start_tun: StartTun,
+  stop: Stop,
+}
 
 #[cfg(target_os = "ios")]
 extern "C" {
   fn DiehaoSingBoxStart(config: *const c_char, error: *mut c_char, capacity: usize) -> usize;
+  fn DiehaoSingBoxStartTun(
+    config: *const c_char,
+    file_descriptor: std::os::raw::c_int,
+    error: *mut c_char,
+    capacity: usize,
+  ) -> usize;
   fn DiehaoSingBoxStop(handle: usize);
 }
 
 #[cfg(target_os = "ios")]
-fn engine_api() -> Result<(Start, Stop), String> {
-  Ok((DiehaoSingBoxStart, DiehaoSingBoxStop))
+fn engine_api() -> Result<EngineApi, String> {
+  Ok(EngineApi {
+    start: DiehaoSingBoxStart,
+    start_tun: DiehaoSingBoxStartTun,
+    stop: DiehaoSingBoxStop,
+  })
 }
 
 #[cfg(target_os = "android")]
-fn engine_api() -> Result<(Start, Stop), String> {
+fn engine_api() -> Result<EngineApi, String> {
   use libloading::Library;
   use std::sync::OnceLock;
-  static API: OnceLock<Result<(Library, Start, Stop), String>> = OnceLock::new();
-  let (_, start, stop) = API
+  static API: OnceLock<Result<(Library, Start, StartTun, Stop), String>> = OnceLock::new();
+  let (_, start, start_tun, stop) = API
     .get_or_init(|| unsafe {
       let load_error = |error| format!("加载移动端 sing-box 失败: {error}");
       let library = Library::new("libdiehao_sing_box.so").map_err(load_error)?;
       let start = *library
         .get::<Start>(b"DiehaoSingBoxStart\0")
         .map_err(load_error)?;
+      let start_tun = *library
+        .get::<StartTun>(b"DiehaoSingBoxStartTun\0")
+        .map_err(load_error)?;
       let stop = *library.get::<Stop>(b"DiehaoSingBoxStop\0").map_err(load_error)?;
-      Ok((library, start, stop))
+      Ok((library, start, start_tun, stop))
     })
     .as_ref()
     .map_err(Clone::clone)?;
-  Ok((*start, *stop))
+  Ok(EngineApi {
+    start: *start,
+    start_tun: *start_tun,
+    stop: *stop,
+  })
 }
 
 struct Engine {
@@ -80,14 +104,17 @@ impl Engine {
 
   fn start_config(config: Value) -> Result<Self, String> {
     let config = CString::new(config.to_string()).map_err(|err| err.to_string())?;
-    let (start, stop) = engine_api()?;
+    let api = engine_api()?;
     let mut error = [0 as c_char; 1024];
-    let handle = unsafe { start(config.as_ptr(), error.as_mut_ptr(), error.len()) };
+    let handle = unsafe { (api.start)(config.as_ptr(), error.as_mut_ptr(), error.len()) };
     if handle == 0 {
       let error = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
       return Err(format!("启动移动端 sing-box 失败: {error}"));
     }
-    Ok(Self { handle, stop })
+    Ok(Self {
+      handle,
+      stop: api.stop,
+    })
   }
 }
 
@@ -95,6 +122,34 @@ impl Drop for Engine {
   fn drop(&mut self) {
     unsafe { (self.stop)(self.handle) };
   }
+}
+
+pub struct TunEngine {
+  _engine: Engine,
+}
+
+pub fn start_tun_engine(config: Value, fd: i32) -> Result<TunEngine, String> {
+  let config = CString::new(config.to_string()).map_err(|err| err.to_string())?;
+  let api = engine_api()?;
+  let mut error = [0 as c_char; 1024];
+  let handle = unsafe {
+    (api.start_tun)(
+      config.as_ptr(),
+      fd as std::os::raw::c_int,
+      error.as_mut_ptr(),
+      error.len(),
+    )
+  };
+  if handle == 0 {
+    let error = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+    return Err(format!("启动 VPN sing-box 失败: {error}"));
+  }
+  Ok(TunEngine {
+    _engine: Engine {
+      handle,
+      stop: api.stop,
+    },
+  })
 }
 
 struct Runtime {
@@ -125,6 +180,34 @@ static RUNTIME: Mutex<RuntimeState> = Mutex::new(RuntimeState::new());
 static MOBILE_POOL_SKIPPED_NODES: Mutex<Option<HashMap<(String, String), String>>> =
   Mutex::new(None);
 static LAST_SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static LATEST_SNAPSHOT: Mutex<Option<(Vec<ProxyPool>, RelayProxyConfig, Vec<AccountRecord>)>> =
+  Mutex::new(None);
+static WATCHDOG_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn ensure_mobile_watchdog() {
+  if WATCHDOG_STARTED.set(()).is_err() {
+    return;
+  }
+  tauri::async_runtime::spawn(async move {
+    loop {
+      tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+      let needs_restart = match RUNTIME.lock() {
+        Ok(state) if !state.closed => state
+          .current
+          .as_ref()
+          .is_some_and(|runtime| !is_runtime_listening(runtime)),
+        _ => false,
+      };
+      if !needs_restart {
+        continue;
+      }
+      let snapshot = LATEST_SNAPSHOT.lock().ok().and_then(|guard| guard.clone());
+      if let Some((pools, relay, accounts)) = snapshot {
+        let _ = sync_runtime(&pools, &relay, &accounts).await;
+      }
+    }
+  });
+}
 
 pub fn last_sync_error() -> Option<String> {
   LAST_SYNC_ERROR.lock().ok().and_then(|g| g.clone())
@@ -137,21 +220,22 @@ fn set_last_sync_error(err: Option<String>) {
 }
 
 fn is_runtime_listening(runtime: &Runtime) -> bool {
-  let probe_url = runtime
+  let mut ports: Vec<u16> = runtime
     .pools
     .values()
-    .flat_map(|nodes| nodes.iter().map(|n| &n.url))
-    .chain(runtime.relay_url.as_ref())
-    .chain(runtime.chained.values())
-    .next();
-  let Some(url) = probe_url else {
+    .flat_map(|nodes| nodes.iter().filter_map(|n| n.url.port()))
+    .chain(runtime.relay_url.as_ref().and_then(|u| u.port()))
+    .chain(runtime.chained.values().filter_map(|u| u.port()))
+    .collect();
+  if ports.is_empty() {
     return true;
-  };
-  let Some(port) = url.port() else {
-    return false;
-  };
-  let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-  std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).is_ok()
+  }
+  ports.sort_unstable();
+  ports.dedup();
+  ports.into_iter().all(|port| {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).is_ok()
+  })
 }
 
 fn allocate_ports(count: usize) -> Result<Vec<u16>, String> {
@@ -321,6 +405,10 @@ pub async fn sync_runtime(
   accounts: &[AccountRecord],
 ) -> Result<(), String> {
   let enable_ipv6 = relay.enable_ipv6;
+  if let Ok(mut guard) = LATEST_SNAPSHOT.lock() {
+    *guard = Some((pools.to_vec(), relay.clone(), accounts.to_vec()));
+  }
+  ensure_mobile_watchdog();
   let entries: Vec<_> = pools
     .iter()
     .flat_map(|pool| {
@@ -382,7 +470,7 @@ pub async fn sync_runtime(
       .lock()
       .map_err(|_| "移动端 sing-box 状态锁异常".to_string())?;
     if state.closed {
-      return Ok(());
+      state.closed = false;
     }
     if entries.is_empty() && relay_spec.is_none() && state.current.is_none() {
       return Ok(());

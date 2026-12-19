@@ -2011,6 +2011,74 @@ pub fn build_singbox_config_full(
   root
 }
 
+#[cfg(any(mobile, test))]
+pub fn build_singbox_vpn_config(
+  outbound: Value,
+  enable_ipv6: bool,
+  mixed_port: u16,
+  tun_mtu: u16,
+) -> Value {
+  let ipv4_route = has_ipv4_route();
+  let domain_strategy = resolve_domain_strategy(enable_ipv6, ipv4_route);
+  let dns_tag = if ipv4_route { "direct_dns" } else { "direct_dns_v6" };
+  let mut ob = match outbound {
+    Value::Object(map) => map,
+    _ => serde_json::Map::new(),
+  };
+  sanitize_singbox_outbound(&mut ob);
+  ob.insert("tag".to_string(), json!("out_vpn"));
+  apply_outbound_domain_resolver(&mut ob, dns_tag, domain_strategy);
+  let default_resolver = json!({ "server": dns_tag, "strategy": domain_strategy });
+  let mut addresses = vec![json!("172.19.0.1/30")];
+  if enable_ipv6 {
+    addresses.push(json!("fdfe:dcba:9876::1/126"));
+  }
+  let mtu = if tun_mtu > 0 { tun_mtu as u32 } else { 9000 };
+  let inbounds = vec![
+    json!({
+      "type": "tun",
+      "tag": "vpn-in",
+      "interface_name": "tun0",
+      "address": addresses,
+      "auto_route": true,
+      "strict_route": true,
+      "stack": "gvisor",
+      "mtu": mtu,
+    }),
+    json!({
+      "type": "mixed",
+      "tag": "in_vpn_mixed",
+      "listen": "127.0.0.1",
+      "listen_port": mixed_port,
+    }),
+  ];
+  let outbounds = vec![
+    Value::Object(ob),
+    json!({
+      "type": "direct",
+      "tag": "direct",
+      "domain_resolver": default_resolver,
+    }),
+  ];
+  let rules = vec![
+    json!({ "action": "sniff" }),
+    json!({ "action": "hijack-dns", "protocol": "dns" }),
+    json!({ "ip_is_private": true, "outbound": "direct" }),
+    json!({ "inbound": ["in_vpn_mixed"], "outbound": "out_vpn" }),
+  ];
+  json!({
+    "log": { "level": "error" },
+    "dns": build_dns_block("out_vpn", enable_ipv6, ipv4_route),
+    "inbounds": inbounds,
+    "outbounds": outbounds,
+    "route": {
+      "default_domain_resolver": default_resolver,
+      "rules": rules,
+      "final": "out_vpn",
+    }
+  })
+}
+
 #[cfg(any(desktop, test))]
 pub fn build_singbox_test_config(
   nodes: &[&SubscriptionNode],
@@ -2201,6 +2269,10 @@ mod desktop_runtime {
       "x86_64-pc-windows-msvc"
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
       "aarch64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+      "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+      "aarch64-unknown-linux-gnu"
     } else {
       ""
     };
@@ -2266,34 +2338,54 @@ mod desktop_runtime {
       const CREATE_NO_WINDOW: u32 = 0x0800_0000;
       cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let child = cmd
+    let mut child = cmd
       .spawn()
       .map_err(|e| format!("启动 sing-box 内核失败: {e}"))?;
     #[cfg(windows)]
     crate::platform::assign_child_to_kill_on_close_job(&child);
+    if let Some(stderr) = child.stderr.take() {
+      let tail = last_stderr_buffer();
+      if let Ok(mut guard) = tail.lock() {
+        guard.clear();
+      }
+      std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+          if let Ok(mut guard) = tail.lock() {
+            if guard.len() > 4096 {
+              let keep_from = guard.len() - 2048;
+              guard.drain(..keep_from);
+            }
+            guard.push_str(&line);
+            guard.push('\n');
+          }
+          eprintln!("[sing-box] {line}");
+        }
+      });
+    }
     Ok(child)
   }
 
+  fn last_stderr_buffer() -> &'static Mutex<String> {
+    static LAST_STDERR: OnceLock<Mutex<String>> = OnceLock::new();
+    LAST_STDERR.get_or_init(|| Mutex::new(String::new()))
+  }
+
   async fn wait_ports_ready(ports: &[u16], child: &mut Child) -> Result<(), String> {
-    let mut check_ports: Vec<u16> = Vec::new();
-    if let Some(&first) = ports.first() {
-      check_ports.push(first);
-    }
-    if let Some(&last) = ports.last() {
-      if !check_ports.contains(&last) {
-        check_ports.push(last);
-      }
-    }
+    let mut check_ports: Vec<u16> = ports.to_vec();
+    check_ports.sort_unstable();
+    check_ports.dedup();
     if check_ports.is_empty() {
       return Ok(());
     }
     for _ in 0..25 {
       if let Ok(Some(status)) = child.try_wait() {
-        let mut stderr_msg = String::new();
-        if let Some(mut err) = child.stderr.take() {
-          use std::io::Read;
-          let _ = err.read_to_string(&mut stderr_msg);
-        }
+        let stderr_msg = last_stderr_buffer()
+          .lock()
+          .ok()
+          .map(|guard| guard.clone())
+          .unwrap_or_default();
         let detail = stderr_msg.trim();
         return Err(if detail.is_empty() {
           format!("sing-box 启动后异常退出 ({status})")
@@ -2331,6 +2423,11 @@ mod desktop_runtime {
             continue;
           }
           if consecutive_failures >= 5 {
+            if last_healthy.elapsed() >= Duration::from_secs(60) {
+              consecutive_failures = 0;
+              backoff_secs = 15;
+              last_healthy = std::time::Instant::now();
+            }
             continue;
           }
           let exited_info = CHILD_STATE.get().and_then(|lock| {
@@ -3293,8 +3390,8 @@ mod mobile_runtime;
 pub use mobile_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   get_skipped_pool_node_reason, last_sync_error, probe_chained_proxy_temp,
-  probe_subscription_node_temp, shutdown_all, sync_runtime, test_subscription_nodes_temp,
-  validate_subscription_nodes,
+  probe_subscription_node_temp, shutdown_all, start_tun_engine, sync_runtime,
+  test_subscription_nodes_temp, validate_subscription_nodes, TunEngine,
 };
 
 #[cfg(not(any(desktop, mobile)))]

@@ -3,6 +3,7 @@ mod browser_bridge;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;
+mod free_proxy;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
@@ -27,6 +28,7 @@ mod site_adapters;
 mod storage;
 mod sync_bundle;
 mod updater;
+mod vpn_runtime;
 
 use platform::ProxyTestResult;
 use session_manager::{
@@ -1272,6 +1274,108 @@ async fn check_accounts_proxy_health(
     return Err("仅账号管理页可以检测代理延迟".to_string());
   }
   mgr.check_accounts_proxy_health(&provider_id).await
+}
+
+#[tauri::command]
+async fn vpn_save_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  config: storage::VpnConfig,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以配置系统 VPN".to_string());
+  }
+  mgr.save_vpn_settings(&app, config).await
+}
+
+#[tauri::command]
+async fn vpn_start(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<vpn_runtime::VpnStatusInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动系统 VPN".to_string());
+  }
+  mgr.start_vpn(&app).await
+}
+
+#[tauri::command]
+async fn vpn_stop(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<vpn_runtime::VpnStatusInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止系统 VPN".to_string());
+  }
+  mgr.stop_vpn(&app).await
+}
+
+#[tauri::command]
+async fn vpn_status(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<vpn_runtime::VpnStatusInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查询系统 VPN 状态".to_string());
+  }
+  Ok(mgr.vpn_status(&app).await)
+}
+
+#[tauri::command]
+async fn vpn_test_exit_ip(
+  _app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以测试系统 VPN 出口".to_string());
+  }
+  mgr.vpn_test_exit_ip().await
+}
+
+#[tauri::command]
+async fn fetch_free_proxies(
+  _app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  sources: Option<Vec<String>>,
+  max_nodes: Option<u16>,
+  only_alive: Option<bool>,
+) -> Result<free_proxy::FreeProxyFetchResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以获取免费代理".to_string());
+  }
+  mgr.fetch_free_proxies(sources, max_nodes, only_alive).await
+}
+
+#[tauri::command]
+async fn update_free_proxy_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pool_id: Option<String>,
+  auto_refresh_hours: Option<u16>,
+  max_nodes: Option<u16>,
+  only_alive: Option<bool>,
+  sources: Option<Vec<String>>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以配置免费代理自动刷新".to_string());
+  }
+  mgr
+    .update_free_proxy_settings(
+      &app,
+      pool_id.as_deref(),
+      auto_refresh_hours,
+      max_nodes,
+      only_alive,
+      sources,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3368,6 +3472,13 @@ pub fn run() {
       delete_proxy_pool,
       test_proxy_pool,
       check_accounts_proxy_health,
+      vpn_save_settings,
+      vpn_start,
+      vpn_stop,
+      vpn_status,
+      vpn_test_exit_ip,
+      fetch_free_proxies,
+      update_free_proxy_settings,
       copy_account_cookie,
       import_account_cookies,
       start_cue_browser_login,
@@ -3527,6 +3638,8 @@ pub fn run() {
           mgr.shutdown_local_services();
         }
         extensions::on_app_exit();
+        vpn_runtime::shutdown_blocking();
+        proxy_bridge::shutdown_local_proxies();
         singbox_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]

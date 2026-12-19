@@ -2511,7 +2511,14 @@ impl SessionManager {
         return Err("中转链式代理未就绪，已阻止绕过中转直连".to_string());
       }
     }
-    platform::parse_account_proxy(&resolved_single)
+    let parsed = platform::parse_account_proxy(&resolved_single)?;
+    if parsed.is_some() {
+      return Ok(parsed);
+    }
+    if let Some(vpn_proxy) = crate::vpn_runtime::mixed_proxy_url() {
+      return Ok(Some(vpn_proxy));
+    }
+    Ok(None)
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -2813,6 +2820,26 @@ impl SessionManager {
       if let Err(err) = self.sync_singbox_runtime(app).await {
         self.inner.lock().await.notice = Some(err);
       }
+      {
+        let (should_auto, cfg, pools) = {
+          let locked = self.inner.lock().await;
+          let cfg = locked.store.settings.vpn.clone();
+          let has_target = cfg.pool_id.is_some() || cfg.manual_url.is_some();
+          (
+            cfg.auto_connect && has_target,
+            cfg,
+            locked.store.proxy_pools.clone(),
+          )
+        };
+        if should_auto {
+          let app_auto = app.clone();
+          tauri::async_runtime::spawn(async move {
+            if let Err(err) = crate::vpn_runtime::start(&app_auto, &cfg, &pools).await {
+              eprintln!("[vpn] auto-connect failed: {err}");
+            }
+          });
+        }
+      }
       let mgr = Arc::clone(self);
       let app_clone = app.clone();
       let channel = tauri::ipc::Channel::new(move |body| {
@@ -2833,6 +2860,7 @@ impl SessionManager {
     }
 
     self.start_webview_auto_approve_watcher(app.clone());
+    self.spawn_free_proxy_refresher(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
     {
