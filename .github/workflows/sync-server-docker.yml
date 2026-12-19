@@ -1,8 +1,9 @@
 name: Build Sync Server Docker
 
+# Manual-only: this workflow publishes the sync-server image to this
+# repository owner's GHCR namespace. It is intentionally NOT triggered by
+# release tags so Android releases never produce a red Docker check.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version_tag:
@@ -51,7 +52,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/ldjx7/diehao-sync-server
+          images: ghcr.io/${{ github.repository_owner }}/diehao-sync-server
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
