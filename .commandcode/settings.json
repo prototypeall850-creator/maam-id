@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(git:*)",
+      "Shell(ls -la ~/.agents/skills/ 2>/dev/null | head -20; echo \"---CWD---\"; ls -la /home/rapit/1/multimuse/.agents/skills 2>/dev/null; echo \"---HOME CLUSTER---\"; ls -la ~/.agents 2>/dev/null)",
+      "Shell(command:*)",
+      "Shell(ls:*)",
+      "Shell(npx --no-install skills --version 2 >& 1)",
+      "Shell(python3 -c \" import json d=json.load(open('/home/rapit/.agents/.skill-lock.json')) print(json.dumps(d['skills'].get('reverse-engineer-anything',{}),indent=2)) print('KEYS', list(d.keys())) print('top-level', {k:v for k,v in d.items() if k!='skills'}) \")",
+      "Shell(cp -r /tmp/security-audit-skill/skills/security-audit /home/rapit/.agents/skills/security-audit cd /tmp/security-audit-skill && HASH=$(git rev-parse HEAD:skills/security-audit) && echo \"hash=$HASH\" python3 - \"$HASH\" <<'EOF' import json,sys,datetime p='/home/rapit/.agents/.skill-lock.json' d=json.load(open(p)) now=datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00','Z') d['skills']['security-audit']={ \"source\":\"cloudflare/security-audit-skill\", \"sourceType\":\"github\", \"sourceUrl\":\"https://github.com/cloudflare/security-audit-skill.git\", \"skillPath\":\"skills/security-audit/SKILL.md\", \"skillFolderHash\":sys.argv[1], \"installedAt\":now, \"updatedAt\":now } json.dump(d,open(p,'w'),indent=2) print('registered') EOF ls /home/rapit/.agents/skills/security-audit | head; rm -rf /tmp/security-audit-skill)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  },
+  "tasteLearning": false
+}

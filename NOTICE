@@ -1,0 +1,31 @@
+MAAM ID — Indonesian build of Multi-Agent Account Manager
+==========================================================
+
+This repository is a modified copy of:
+
+  ldjx7/multi-agent-account-manager
+  https://github.com/ldjx7/multi-agent-account-manager
+  Upstream baseline: v0.9.1
+  License: Apache License 2.0 (see LICENSE)
+
+Indonesian localization (src/locales/id.ts and the *-ID maps in src/i18n.ts)
+was adapted from the community fork:
+
+  aryarifki/MAAM
+  https://github.com/aryarifki/MAAM
+  License: Apache License 2.0
+
+Summary of changes made in this repository:
+
+- Added Bahasa Indonesia locale (src/locales/id.ts) and wired it into
+  src/i18n.ts as the default UI language (with English fallback for keys
+  that have not been translated yet).
+- Added Indonesian backend message maps (BACKEND_EXACT_ID and
+  BACKEND_PATTERN_RULES_ID) and CJK sanitization fallback.
+- Added scripts/i18n-report.mjs plus `npm run i18n:report` / `i18n:check`
+  to track translation coverage.
+- Renamed the application identity to "MAAM ID"
+  (identifier: id.maam.accountmanager).
+- Updated Android launcher label syncing for the Indonesian locale.
+
+All upstream copyright and license notices are retained.
